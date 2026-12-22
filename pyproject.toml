@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pexo"
+version = "0.1.0"
+description = "Portable exo clone for Linux & Android with Nvidia, AMD, Intel GPU support and P2P clustering"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "pexo contributors" }]
+dependencies = []
+
+[project.optional-dependencies]
+llamacpp = ["llama-cpp-python>=0.2.90"]
+torch = ["torch>=2.2.0"]
+numpy = ["numpy>=1.26.0"]
+
+[project.scripts]
+pexo = "pexo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pexo*"]
