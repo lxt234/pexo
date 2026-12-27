@@ -21,6 +21,7 @@ class NodeInfo:
     last_seen: float = field(default_factory=time.time)
     status: str = "online"  # online | degraded | offline
     rtt_ms: Optional[float] = None
+    rpc_port: Optional[int] = None
 
     @property
     def base_url(self) -> str:
@@ -36,6 +37,7 @@ class NodeInfo:
             "last_seen": self.last_seen,
             "status": self.status,
             "rtt_ms": self.rtt_ms,
+            "rpc_port": self.rpc_port,
         }
 
     @classmethod
@@ -48,6 +50,7 @@ class NodeInfo:
             last_seen=float(data.get("last_seen", time.time())),
             status=str(data.get("status", "online")),
             rtt_ms=data.get("rtt_ms"),
+            rpc_port=int(data["rpc_port"]) if data.get("rpc_port") is not None else None,
         )
 
 

@@ -10,7 +10,8 @@ import uuid
 from typing import AsyncIterator, Dict, List, Optional, Tuple
 
 from .discovery import PeerDiscovery, http_post_json_sync
-from .engine import InferenceEngine, ShardExecutionResult, create_engine
+from .engine import DEFAULT_LLAMA_PORT, InferenceEngine, ShardExecutionResult, create_engine
+from .engine.rpc_runtime import default_rpc_port
 from .hardware import DeviceCapabilities, probe_device_capabilities
 from .models import ModelCard, get_model, list_models
 from .partitioning import RingMemoryWeightedPartitioningStrategy
@@ -53,6 +54,11 @@ class PexoNode:
         peer_timeout_s: float = 15.0,
         heartbeat_interval_s: float = 2.5,
         capabilities: Optional[DeviceCapabilities] = None,
+        rpc_port: Optional[int] = None,
+        rpc_server_path: Optional[str] = None,
+        llama_server_url: Optional[str] = None,
+        auto_start_rpc: bool = True,
+        llama_port: int = DEFAULT_LLAMA_PORT,
     ) -> None:
         self.bind_host = host
         self.port = port
@@ -61,11 +67,23 @@ class PexoNode:
         self.node_id = node_id or f"{self.capabilities.hostname}-{uuid.uuid4().hex[:8]}"
         self.peer_timeout_s = peer_timeout_s
         self.model_path = model_path
+        self.rpc_port = (
+            rpc_port
+            if rpc_port is not None
+            else (self.capabilities.rpc_port or default_rpc_port())
+        )
+        self.llama_server_url = llama_server_url
 
         self.engine: InferenceEngine = create_engine(
             backend=self.capabilities.preferred_backend,
             model_path=model_path,
             llama_server_path=self.capabilities.llama_server_path,
+            rpc_port=self.rpc_port,
+            rpc_server_path=rpc_server_path,
+            server_url=llama_server_url,
+            auto_start_rpc=auto_start_rpc,
+            rpc_advertise_host=self.advertise_host,
+            llama_port=llama_port,
         )
         self.partitioner = RingMemoryWeightedPartitioningStrategy()
         self.discovery = PeerDiscovery(
@@ -82,6 +100,14 @@ class PexoNode:
         self._register_self()
 
     @property
+    def is_real_rpc(self) -> bool:
+        return bool(getattr(self.engine, "is_real_rpc", False))
+
+    @property
+    def rpc_endpoint(self) -> Optional[str]:
+        return getattr(self.engine, "rpc_endpoint", None)
+
+    @property
     def self_info(self) -> NodeInfo:
         return NodeInfo(
             node_id=self.node_id,
@@ -90,6 +116,7 @@ class PexoNode:
             capabilities=self.capabilities,
             last_seen=time.time(),
             status="online",
+            rpc_port=self.rpc_port if self.rpc_endpoint else None,
         )
 
     def _register_self(self) -> None:
@@ -303,7 +330,89 @@ class PexoNode:
         )
         return self.partitioner.partition(self.state.online_nodes(), card)
 
+    def remote_rpc_peers(self) -> List[str]:
+        """Collect `host:rpc_port` endpoints of remote online RPC workers."""
+        peers: List[str] = []
+        for peer in self.state.online_nodes():
+            if peer.node_id == self.node_id or not peer.rpc_port:
+                continue
+            peers.append(f"{peer.host}:{peer.rpc_port}")
+        return list(dict.fromkeys(peers))
+
+    def configure_engine_rpc(self, extra_peers: Optional[List[str]] = None) -> None:
+        if not self.is_real_rpc:
+            return
+        configure = getattr(self.engine, "configure_rpc_peers", None)
+        if configure is None:
+            return
+        peers = self.remote_rpc_peers() + list(extra_peers or [])
+        configure(peers)
+
     async def execute_pipeline(self, model_id: str, prompt: str) -> ShardExecutionResult:
+        """Run real llama.cpp RPC inference, or simulated activation flow as fallback."""
+        if self.is_real_rpc:
+            return await self._execute_rpc_pipeline(model_id=model_id, prompt=prompt)
+        return await self._execute_simulated_pipeline(model_id=model_id, prompt=prompt)
+
+    async def _execute_rpc_pipeline(self, model_id: str, prompt: str) -> ShardExecutionResult:
+        """Coordinate llama-server with `--rpc` workers discovered from shard placement."""
+        request_id = f"rpc-{uuid.uuid4().hex[:10]}"
+        shards = self.get_or_plan_shards(model_id)
+        self.configure_engine_rpc()
+        hop_trace: List[Dict[str, object]] = []
+        discovered_peers: List[str] = []
+        last_result: Optional[ShardExecutionResult] = None
+
+        for shard in shards:
+            if shard.node_id == self.node_id or shard.node_id not in self.state.nodes:
+                last_result = await self.engine.forward_shard(
+                    shard=shard,
+                    request_id=request_id,
+                    prompt=prompt,
+                    hop_trace=hop_trace,
+                )
+                hop_trace = list(last_result.hop_trace)
+            else:
+                peer = self.state.nodes[shard.node_id]
+                resp, _ = await asyncio.to_thread(
+                    http_post_json_sync,
+                    f"{peer.base_url}/p2p/forward_shard",
+                    {
+                        "shard": shard.to_dict(),
+                        "request_id": request_id,
+                        "prompt": prompt,
+                        "activation": [],
+                        "hop_trace": hop_trace,
+                    },
+                    10.0,
+                )
+                if not resp or "hop_trace" not in resp:
+                    raise RuntimeError(
+                        f"RPC peer {peer.node_id} ({peer.base_url}) unreachable during real inference; "
+                        "refusing to fabricate activations."
+                    )
+                endpoint = resp.get("rpc_endpoint")
+                if endpoint:
+                    discovered_peers.append(str(endpoint))
+                hop_trace = list(resp.get("hop_trace", hop_trace))
+                last_result = ShardExecutionResult(
+                    request_id=request_id,
+                    model_id=model_id,
+                    shard_node_id=shard.node_id,
+                    backend=str(resp.get("backend", shard.backend)),
+                    start_layer=shard.start_layer,
+                    end_layer=shard.end_layer,
+                    activation=[],
+                    hop_trace=hop_trace,
+                )
+
+        self.configure_engine_rpc(discovered_peers)
+        if last_result is None:
+            fallback_shard = Shard(model_id=model_id, start_layer=0, end_layer=1, n_layers=1, node_id=self.node_id)
+            last_result = await self.engine.forward_shard(fallback_shard, request_id, prompt)
+        return last_result
+
+    async def _execute_simulated_pipeline(self, model_id: str, prompt: str) -> ShardExecutionResult:
         """Pass activations sequentially through every node shard in the cluster ring."""
         request_id = f"req-{uuid.uuid4().hex[:10]}"
         shards = self.get_or_plan_shards(model_id)
@@ -387,10 +496,17 @@ class PexoNode:
         return [card.to_dict() for card in list_models()]
 
     async def start(self) -> None:
+        if self.is_real_rpc:
+            started = await asyncio.to_thread(self.engine.start)
+            if started:
+                logger.info("RPC worker ready at %s", self.rpc_endpoint)
         await self.discovery.start(self.sync_with_peers)
 
     async def stop(self) -> None:
         await self.discovery.stop()
+        stop_engine = getattr(self.engine, "stop", None)
+        if stop_engine is not None:
+            await asyncio.to_thread(stop_engine)
         leave_ev = ClusterEvent(
             event_type="node_left",
             payload={"node_id": self.node_id},

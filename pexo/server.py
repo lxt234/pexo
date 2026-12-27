@@ -143,6 +143,8 @@ class PexoHTTPServer:
                     "node_id": self.node.node_id,
                     "backend": self.node.capabilities.preferred_backend,
                     "os": self.node.capabilities.os_name,
+                    "engine": "llamacpp-rpc" if self.node.is_real_rpc else "simulated-pipeline",
+                    "rpc_endpoint": self.node.rpc_endpoint,
                 },
             )
             return
@@ -238,7 +240,9 @@ class PexoHTTPServer:
                 activation=data.get("activation"),
                 hop_trace=data.get("hop_trace"),
             )
-            await self._send_json(writer, 200, result.to_dict())
+            payload = result.to_dict()
+            payload["rpc_endpoint"] = self.node.rpc_endpoint
+            await self._send_json(writer, 200, payload)
             return
 
         await self._send_json(writer, 404, {"error": f"Unknown route: {method} {path}"})

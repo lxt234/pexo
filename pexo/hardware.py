@@ -79,6 +79,7 @@ class DeviceCapabilities:
     is_android: bool = False
     unified_memory: bool = False
     llama_server_path: Optional[str] = None
+    rpc_port: Optional[int] = None
 
     @property
     def total_vram_bytes(self) -> int:
@@ -131,6 +132,7 @@ class DeviceCapabilities:
             is_android=bool(data.get("is_android", False)),
             unified_memory=bool(data.get("unified_memory", False)),
             llama_server_path=data.get("llama_server_path"),
+            rpc_port=int(data["rpc_port"]) if data.get("rpc_port") is not None else None,
         )
 
 
@@ -569,6 +571,18 @@ def _find_llama_server() -> Optional[str]:
     return None
 
 
+def _find_rpc_server() -> Optional[str]:
+    from .engine.rpc_runtime import find_rpc_server_binary
+
+    return find_rpc_server_binary()
+
+
+def default_rpc_port() -> int:
+    from .engine.rpc_runtime import default_rpc_port as _default_rpc_port
+
+    return _default_rpc_port()
+
+
 def probe_device_capabilities(forced_backend: Optional[str] = None) -> DeviceCapabilities:
     """Inspect the local Linux or Android machine and return its capabilities."""
     android = is_android_environment()
@@ -597,6 +611,7 @@ def probe_device_capabilities(forced_backend: Optional[str] = None) -> DeviceCap
         unified = bool(gpus) and all(g.is_integrated for g in gpus)
 
     preferred = _choose_preferred_backend(gpus, forced_backend)
+    rpc_binary = _find_rpc_server()
     return DeviceCapabilities(
         hostname=hostname,
         os_name=os_name,
@@ -610,6 +625,7 @@ def probe_device_capabilities(forced_backend: Optional[str] = None) -> DeviceCap
         is_android=android,
         unified_memory=unified,
         llama_server_path=_find_llama_server(),
+        rpc_port=default_rpc_port() if rpc_binary else None,
     )
 
 

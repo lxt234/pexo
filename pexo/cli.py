@@ -12,6 +12,7 @@ from typing import List, Optional
 
 from . import __version__
 from .discovery import parse_peer_list
+from .engine.rpc_runtime import default_rpc_port, find_rpc_server_binary
 from .hardware import format_bytes, probe_device_capabilities
 from .models import get_model, list_models
 from .node import PexoNode
@@ -33,6 +34,8 @@ def _cmd_devices(args: argparse.Namespace) -> int:
     print(f"Preferred Backend: {caps.preferred_backend}")
     print(f"Usable Memory:     {format_bytes(caps.usable_memory_bytes)}")
     print(f"llama-server:      {caps.llama_server_path or 'not found (using simulated-pipeline fallback)'}")
+    rpc_bin = find_rpc_server_binary()
+    print(f"rpc-server:        {rpc_bin or 'not found (remote layer offload disabled)'} (port {default_rpc_port()})")
     print("")
     if not caps.gpus:
         print("Detected GPUs: none (using CPU fallback)")
@@ -96,6 +99,11 @@ async def _run_node(args: argparse.Namespace) -> int:
         backend=args.backend,
         model_path=args.model,
         enable_udp=not args.no_udp,
+        rpc_port=args.rpc_port,
+        rpc_server_path=args.rpc_server,
+        llama_server_url=args.llama_server_url,
+        auto_start_rpc=not args.no_auto_rpc,
+        llama_port=args.llama_port,
     )
     server = PexoHTTPServer(node)
     await server.start()
@@ -107,6 +115,9 @@ async def _run_node(args: argparse.Namespace) -> int:
     print(f"  Hardware:  {node.capabilities.chip_summary} | Usable: {format_bytes(node.capabilities.usable_memory_bytes)}")
     print(f"  Dashboard: http://{node.advertise_host}:{node.port}/")
     print(f"  API Base:  http://{node.advertise_host}:{node.port}/v1")
+    print(f"  Engine:    {'llamacpp-rpc' if node.is_real_rpc else 'simulated-pipeline'}")
+    if node.rpc_endpoint:
+        print(f"  RPC:       {node.rpc_endpoint}")
     if peers:
         print(f"  Peers:     {', '.join(f'{h}:{p}' for h, p in peers)}")
 
@@ -156,7 +167,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--advertise-host", default=None)
     p_run.add_argument("--peers", default=None, help="Comma-separated seed peers (e.g. 192.168.1.10:52415,192.168.1.11:52415)")
     p_run.add_argument("--backend", default="auto", choices=["auto", "cuda", "rocm", "sycl", "vulkan", "opencl", "cpu"])
-    p_run.add_argument("--model", default=None, help="Optional path to a GGUF model for llama.cpp execution")
+    p_run.add_argument("--model", default=None, help="Path to a GGUF model; enables real llama.cpp RPC inference")
+    p_run.add_argument("--rpc-port", type=int, default=None, help="Port for local rpc-server worker (default: PEXO_RPC_PORT or 50052)")
+    p_run.add_argument("--rpc-server", default=None, help="Path to the rpc-server binary")
+    p_run.add_argument("--llama-server-url", default=None, help="Use an already running llama-server at this base URL")
+    p_run.add_argument("--llama-port", type=int, default=8080, help="Port for the local coordinating llama-server")
+    p_run.add_argument("--no-auto-rpc", action="store_true", help="Do not spawn a local rpc-server worker")
     p_run.add_argument("--no-udp", action="store_true", help="Disable LAN UDP broadcast discovery")
     p_run.add_argument("--debug", action="store_true")
     return parser
